@@ -425,6 +425,9 @@ def remove_previous_managed_artworks(current_id: str) -> None:
 
 
 def run_cycle(allow_wake: bool = True) -> bool:
+    if night_now():
+        LOG.info("Night window: photo rotation forbidden")
+        return False
     failed_paths = set()
     # A second photo is attempted ONLY if the TV answers but refuses to display
     # the first. Unknown upload outcomes or unavailable TV status stop safely.
@@ -487,16 +490,17 @@ def main(continuous: bool = False) -> None:
                 state, details = read_tv_state()
                 if state != last_state:
                     LOG.info("TV state: %s %s", state, details)
-                if state == "on" and last_state != "on":
+                if state in ("on", "ambiguous") and last_state not in ("on", "ambiguous"):
                     next_rotation = now
                 last_state = state
 
-        if not night_now() and last_state == "on" and time.monotonic() >= next_rotation:
+        # Some Frames report REST standby even while actively showing Art Mode.
+        if not night_now() and last_state in ("on", "ambiguous") and time.monotonic() >= next_rotation:
             success = run_cycle(allow_wake=False)
             next_rotation = time.monotonic() + (INTERVAL if success else max(INTERVAL, 1200))
             next_check = min(next_check, time.monotonic())
 
-        if NEXT_REQUEST.exists() and last_state == "on" and not night_now():
+        if NEXT_REQUEST.exists() and last_state in ("on", "ambiguous") and not night_now():
             NEXT_REQUEST.unlink(missing_ok=True)
             LOG.info("Immediate rotation requested")
             next_rotation = 0.0
