@@ -386,6 +386,10 @@ def upload_and_select(data: bytes, allow_wake: bool = True) -> str:
     if not new_id:
         raise RuntimeError("Unconfirmed upload: refusing to resend blindly")
 
+    # Never start displaying a new artwork after the overnight cutoff,
+    # even if the upload began shortly before 23:00.
+    if night_now():
+        raise RuntimeError("Night window began during upload; skip selecting artwork")
     # Keep Art Mode untouched: OFF/ON is harmful on this Frame firmware.
     select_and_verify(new_id)
     return new_id
@@ -432,6 +436,9 @@ def run_cycle(allow_wake: bool = True) -> bool:
     # A second photo is attempted ONLY if the TV answers but refuses to display
     # the first. Unknown upload outcomes or unavailable TV status stop safely.
     for photo_attempt in range(2):
+        if night_now():
+            LOG.info("Night window started during cycle; stopping")
+            return False
         choice = choose_photo(skip_paths=failed_paths)
         if not choice:
             return False
