@@ -9,6 +9,7 @@ from queue import Empty
 import sys
 import time
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from io import BytesIO
 from pathlib import Path
 
@@ -26,6 +27,10 @@ SIZE = (1920, 1080)  # QE32LS03C native Full HD
 CONNECT_ATTEMPTS = 3
 PAUSE_BETWEEN_ATTEMPTS = 12
 DISPLAY_RESELECT_ATTEMPTS = 2
+TV_CHECK_SECONDS = 300
+NIGHT_START_HOUR = 23
+NIGHT_END_HOUR = 7
+LOCAL_TIMEZONE = ZoneInfo("Europe/Zurich")
 
 
 class DisplayVerificationError(RuntimeError):
@@ -198,6 +203,23 @@ def _tv_worker(queue, command: str, payload=None):
             result = art.select_image(payload)
         elif command == "delete":
             result = art.delete(payload)
+        elif command == "power_status":
+            # REST standby alone is NOT conclusive for a Samsung Frame in Art Mode.
+            try:
+                info = tv.rest_device_info()
+                device = info.get("device", {}) if isinstance(info, dict) else {}
+                rest = str(device.get("PowerState", "")).lower()
+            except Exception:
+                rest = "unknown"
+            try:
+                art_state = str(art.get_artmode()).lower()
+            except Exception:
+                art_state = "unknown"
+            result = {"rest": rest, "art": art_state}
+        elif command == "power_off":
+            # Only after positively confirming power ON; never blindly toggle.
+            tv.hold_key("KEY_POWER", 3)
+            result = True
         else:
             raise ValueError(command)
         queue.put(("ok", result))
@@ -232,6 +254,50 @@ def tv_call(command: str, payload=None, timeout: int = 15):
             proc.kill()
             proc.join()
         queue.close()
+
+
+def night_now(now=None) -> bool:
+    local = (now or datetime.now(LOCAL_TIMEZONE)).astimezone(LOCAL_TIMEZONE)
+    return local.hour >= NIGHT_START_HOUR or local.hour < NIGHT_END_HOUR
+
+
+def read_tv_state() -> tuple[str, dict]:
+    """TV state: on/off/ambiguous/unknown, never treating reachability as ON."""
+    try:
+        state = tv_call("power_status", timeout=14)
+    except Exception as exc:
+        LOG.warning("Power status unavailable: %s", exc)
+        return "unknown", {}
+    rest = str(state.get("rest", "unknown")).lower()
+    art = str(state.get("art", "unknown")).lower()
+    if rest in ("on", "poweron", "power_on"):
+        return "on", state
+    if rest in ("off", "poweroff", "power_off"):
+        return "off", state
+    if rest in ("standby", "stand_by"):
+        if art in ("on", "true", "1"):
+            # Art might be visible, or the TV may be caching art mode in standby.
+            return "ambiguous", state
+        return "off", state
+    return "unknown", state
+
+
+def nighttime_guard() -> None:
+    """Request standby only when REST explicitly confirms ON."""
+    state, details = read_tv_state()
+    if state == "on":
+        LOG.warning("Night: TV reports ON; requesting standby")
+        try:
+            tv_call("power_off", timeout=12)
+        except Exception:
+            LOG.exception("Nighttime power-off failed")
+    elif state == "ambiguous":
+        LOG.warning("Night: REST standby + art on (ambiguous); "
+                    "not toggling power to avoid waking an already-off TV: %s", details)
+    elif state == "unknown":
+        LOG.warning("Night: TV status unavailable; cannot confirm shutdown")
+    else:
+        LOG.info("Night: TV off (%s)", details)
 
 
 def inventory() -> set[str]:
@@ -289,9 +355,10 @@ def select_and_verify(content_id: str) -> None:
         f"{DISPLAY_RESELECT_ATTEMPTS + 1} selections; choosing a different photo")
 
 
-def upload_and_select(data: bytes) -> str:
+def upload_and_select(data: bytes, allow_wake: bool = True) -> str:
     """Upload once, identify the TV artwork ID, then verify the displayed state."""
-    wake_tv()
+    if allow_wake:
+        wake_tv()
     before = inventory()
     LOG.info("TV inventory before upload: %d unique artworks", len(before))
     try:
@@ -357,7 +424,7 @@ def remove_previous_managed_artworks(current_id: str) -> None:
             LOG.info("Confirmed removal of prior managed artwork %s", cid)
 
 
-def run_cycle() -> bool:
+def run_cycle(allow_wake: bool = True) -> bool:
     failed_paths = set()
     # A second photo is attempted ONLY if the TV answers but refuses to display
     # the first. Unknown upload outcomes or unavailable TV status stop safely.
@@ -369,7 +436,7 @@ def run_cycle() -> bool:
         relative = path.relative_to(IMAGES_DIR).as_posix()
         try:
             data = make_image(path)
-            content_id = upload_and_select(data)
+            content_id = upload_and_select(data, allow_wake=allow_wake)
             # Store exactly the same processed JPEG as the one sent to the TV.
             atomic_write(WALLPAPER, data)
             when = photo_date(path)
@@ -403,22 +470,37 @@ def main(continuous: bool = False) -> None:
         run_cycle()
         return
     from config import INTERVAL
-    LOG.info("Continuous Art Mode started with interval=%ds", INTERVAL)
+    LOG.info("Continuous TV-aware mode: check=%ds, rotation=%ds, night=%02d-%02d %s",
+             TV_CHECK_SECONDS, INTERVAL, NIGHT_START_HOUR,
+             NIGHT_END_HOUR, LOCAL_TIMEZONE)
+    next_check = 0.0
+    next_rotation = 0.0
+    last_state = None
     while True:
-        started = time.monotonic()
-        success = run_cycle()
-        # Back off after any failed cycle to avoid flooding TV with orphaned uploads.
-        delay = INTERVAL if success else max(INTERVAL, 1200)
-        remaining = max(1, delay - (time.monotonic() - started))
-        while remaining > 0:
-            if NEXT_REQUEST.exists():
-                NEXT_REQUEST.unlink(missing_ok=True)
-                LOG.info("Immediate rotation requested")
-                break
-            pause = min(2, remaining)
-            time.sleep(pause)
-            remaining -= pause
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + TV_CHECK_SECONDS
+            if night_now():
+                nighttime_guard()
+                last_state = "night"
+            else:
+                state, details = read_tv_state()
+                if state != last_state:
+                    LOG.info("TV state: %s %s", state, details)
+                if state == "on" and last_state != "on":
+                    next_rotation = now
+                last_state = state
 
+        if not night_now() and last_state == "on" and time.monotonic() >= next_rotation:
+            success = run_cycle(allow_wake=False)
+            next_rotation = time.monotonic() + (INTERVAL if success else max(INTERVAL, 1200))
+            next_check = min(next_check, time.monotonic())
+
+        if NEXT_REQUEST.exists() and last_state == "on" and not night_now():
+            NEXT_REQUEST.unlink(missing_ok=True)
+            LOG.info("Immediate rotation requested")
+            next_rotation = 0.0
+        time.sleep(2)
 
 if __name__ == "__main__":
     main("--loop" in sys.argv)
