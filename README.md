@@ -95,6 +95,30 @@ sudo systemctl status art-mode.service --no-pager
 
 Pour garder une photo fixe temporairement, exécuter `sudo systemctl stop art-mode.service`. Si le service est toujours `enabled`, il reprend au **prochain redémarrage du Pi**. Un redémarrage ou démarrage manuel du service change potentiellement l'image affichée.
 
+### Pilotage automatique de l'alimentation (Pi allumé 24 h/24)
+
+Le service `art-mode.service` reste actif en permanence, mais le moteur
+vérifie **l'état Samsung toutes les 5 minutes** (heure `Europe/Zurich`) :
+
+- **07:00–22:59** : si la TV est allumée (ou si Art Mode est déclaré actif),
+  la rotation reprend à sa cadence `INTERVAL` (20 min par défaut) ;
+  lorsqu'elle est éteinte, le Pi attend sans réveiller la TV.
+- **23:00–06:59** : la rotation est interdite, même lors d'un cycle manuel.
+  Si la TV déclare explicitement `PowerState=on`, le Pi envoie une
+  **pression longue sur Power** pour demander la veille, puis vérifie à
+  nouveau lors du prochain passage. Il ne la rallume pas à 07:00.
+- **État ambigu** : des modèles The Frame déclarent `PowerState=standby`
+  tout en montrant Art Mode, et le statut Art Mode peut rester mémorisé après
+  extinction. Le programme **n'envoie pas de commande Power à l'aveugle**
+  dans ce cas (risque d'allumer la TV au lieu de l'éteindre) et écrit un
+  avertissement dans le journal. L'arrêt nocturne ne peut donc pas être
+  garanti à 100 % sans retour d'état fiable du modèle installé.
+
+La première vérification a lieu au lancement du service, puis toutes les cinq
+minutes, au mieux : une opération réseau lente peut décaler le passage suivant.
+Le moteur ne modifie pas les réglages du téléviseur et ne réveille pas la TV pour
+les rotations normales. Contrôle : `journalctl -u art-mode.service -f`.
+
 ### Vérification de l'affichage Samsung
 
 Après l'upload, le moteur ne se contente plus de l'accusé de réception de `select_image` :
