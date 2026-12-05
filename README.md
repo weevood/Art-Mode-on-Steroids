@@ -119,17 +119,17 @@ minutes, au mieux : une opération réseau lente peut décaler le passage suivan
 Le moteur ne modifie pas les réglages du téléviseur et ne réveille pas la TV pour
 les rotations normales. Contrôle : `journalctl -u art-mode.service -f`.
 
-### Sécurité des œuvres Samsung
+### Gestion des œuvres temporaires Samsung
 
-**Depuis décembre 2026, la suppression automatique des anciennes œuvres de la
-bibliothèque Samsung est désactivée.** Une rotation réussie enregistre le nouvel
-identifiant, mais **ne supprime aucune œuvre précédente**. La bibliothèque
-d'œuvres est gérée manuellement ; les éventuelles suppressions demandées par
-le raccourci « Bannir cette photo » restent des opérations explicites distinctes.
+Après chaque nouvelle photo **confirmée affichée**, le moteur supprime
+**uniquement la photo qu'il avait affichée juste avant**, si elle a bien
+été importée par le moteur et si la nouvelle est toujours affichée et présente
+dans la bibliothèque Samsung. Il vérifie que cette seule suppression a abouti.
 
-Si la TV ne retourne plus d'inventaire Art Mode, le moteur n'envoie aucun
-upload à l'aveugle. Les JPEG du Raspberry et l'historique
-`uploaded_images.json` doivent être conservés pour le diagnostic.
+Il ne balaie **jamais tout l'historique** pour supprimer les œuvres plus anciennes,
+et ne supprime aucune œuvre personnelle importée directement sur la TV.
+Si l'API Art Mode n'est pas disponible ou qu'une vérification échoue,
+le moteur ne supprime rien. Les photos sources du Raspberry restent intactes.
 
 ### Vérification de l'affichage Samsung
 
@@ -186,7 +186,7 @@ Les suppressions distantes ne sont permises que si :
 
 En cas d'export partiel, les JPEG valides peuvent être envoyés, **mais le script n'efface aucun fichier du Pi**. Une suppression massive volontaire de plus de 20 % demandera une intervention, et ne doit pas être contournée sans vérifier l'album. Le nettoyage automatique ne touche **ni aux originaux dans Apple Photos**, ni aux autres répertoires du Raspberry.
 
-Le moteur conserve `uploaded_images.json` (historique des œuvres envoyées à la TV) et ne supprime plus automatiquement les anciennes œuvres de la bibliothèque Samsung. **Ne pas supprimer cet historique.** Le changement du miroir ne supprime pas instantanément l'image déjà affichée sur la TV.
+Le moteur conserve `uploaded_images.json` (historique des œuvres envoyées à la TV) et supprime uniquement l'œuvre immédiatement précédente, après confirmation de la nouvelle, sans nettoyage global de la bibliothèque. **Ne pas supprimer cet historique.** Le changement du miroir ne supprime pas instantanément l'image déjà affichée sur la TV.
 
 ## Raccourci iOS « Bannir cette photo »
 
