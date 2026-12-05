@@ -316,6 +316,26 @@ def inventory() -> set[str]:
     return tv_call("inventory", timeout=18)
 
 
+class ArtChannelUnavailable(RuntimeError):
+    """Samsung Art Mode did not answer before any photo was uploaded."""
+
+
+def initial_inventory() -> set[str]:
+    """Check Art Mode before upload; retry only this read-only operation."""
+    for attempt in range(2):
+        try:
+            return inventory()
+        except (TimeoutError, RuntimeError) as exc:
+            LOG.warning("Art Mode inventory unavailable (%d/2): %s",
+                        attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(3)
+    raise ArtChannelUnavailable(
+        "Samsung REST says TV is on, but Art Mode API is not responding; "
+        "no image uploaded. Retrying on next 5-minute TV check."
+    )
+
+
 def reported_as_current(result, expected_id: str) -> bool:
     """Confirm actual reported current artwork, not select_image acknowledgement."""
     if not isinstance(result, dict):
@@ -371,7 +391,7 @@ def upload_and_select(data: bytes, allow_wake: bool = True) -> str:
     """Upload once, identify the TV artwork ID, then verify the displayed state."""
     if allow_wake:
         wake_tv()
-    before = inventory()
+    before = initial_inventory()
     LOG.info("TV inventory before upload: %d unique artworks", len(before))
     try:
         tv_call("upload", data, timeout=15)
@@ -474,6 +494,10 @@ def run_cycle(allow_wake: bool = True) -> bool:
             remove_previous_managed_artworks(content_id)
             LOG.info("Cycle finished; wallpaper updated at %s", WALLPAPER)
             return True
+        except ArtChannelUnavailable as exc:
+            LOG.warning("%s", exc)
+            # This failure is before any upload: retry safely after a TV poll.
+            raise
         except DisplayVerificationError as exc:
             LOG.warning("Photo %s not displayed after retries: %s", relative, exc)
             failed_paths.add(relative)
@@ -515,8 +539,15 @@ def main(continuous: bool = False) -> None:
 
         # Some Frames report REST standby even while actively showing Art Mode.
         if not night_now() and last_state in ("on", "ambiguous") and time.monotonic() >= next_rotation:
-            success = run_cycle(allow_wake=False)
-            next_rotation = time.monotonic() + (INTERVAL if success else max(INTERVAL, 1200))
+            try:
+                success = run_cycle(allow_wake=False)
+            except ArtChannelUnavailable:
+                # Read-only failure: safe to recheck at the next five-minute poll.
+                success = False
+                next_rotation = time.monotonic() + TV_CHECK_SECONDS
+            else:
+                # After a possibly ambiguous upload, keep the longer backoff.
+                next_rotation = time.monotonic() + (INTERVAL if success else max(INTERVAL, 1200))
             next_check = min(next_check, time.monotonic())
 
         if NEXT_REQUEST.exists() and last_state in ("on", "ambiguous") and not night_now():
