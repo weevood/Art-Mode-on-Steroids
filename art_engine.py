@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import requests
 import multiprocessing as mp
 from queue import Empty
 import sys
@@ -203,19 +204,8 @@ def _tv_worker(queue, command: str, payload=None):
             result = art.select_image(payload)
         elif command == "delete":
             result = art.delete(payload)
-        elif command == "power_status":
-            # REST standby alone is NOT conclusive for a Samsung Frame in Art Mode.
-            try:
-                info = tv.rest_device_info()
-                device = info.get("device", {}) if isinstance(info, dict) else {}
-                rest = str(device.get("PowerState", "")).lower()
-            except Exception:
-                rest = "unknown"
-            try:
-                art_state = str(art.get_artmode()).lower()
-            except Exception:
-                art_state = "unknown"
-            result = {"rest": rest, "art": art_state}
+        elif command == "art_status":
+            result = str(art.get_artmode()).lower()
         elif command == "power_off":
             # Only after positively confirming power ON; never blindly toggle.
             tv.hold_key("KEY_POWER", 3)
@@ -262,23 +252,45 @@ def night_now(now=None) -> bool:
 
 
 def read_tv_state() -> tuple[str, dict]:
-    """TV state: on/off/ambiguous/unknown, never treating reachability as ON."""
+    """Read a fast bounded REST status first, then Art Mode only when needed.
+
+    The old combined Samsung worker could hang before returning either result,
+    freezing the daytime rotation in "unknown". Both independent checks now
+    have strict deadlines. Connection by itself is never treated as power ON.
+    """
+    rest = "unknown"
+    art = "unknown"
     try:
-        state = tv_call("power_status", timeout=14)
+        response = requests.get(f"http://{TV_IP}:8001/api/v2/",
+                                timeout=(2, 3))
+        response.raise_for_status()
+        info = response.json()
+        device = info.get("device", {}) if isinstance(info, dict) else {}
+        rest = str(device.get("PowerState", "unknown")).lower()
     except Exception as exc:
-        LOG.warning("Power status unavailable: %s", exc)
-        return "unknown", {}
-    rest = str(state.get("rest", "unknown")).lower()
-    art = str(state.get("art", "unknown")).lower()
+        LOG.debug("TV REST power status unavailable: %s", exc)
+
     if rest in ("on", "poweron", "power_on"):
-        return "on", state
+        return "on", {"rest": rest, "art": art}
+
+    # Art Mode reports "on" while a Frame displays artwork, even when REST
+    # says standby; use it to resume rotation without waking the television.
+    try:
+        art = str(tv_call("art_status", timeout=8)).lower()
+    except Exception as exc:
+        LOG.debug("TV Art Mode status unavailable: %s", exc)
+
+    state = {"rest": rest, "art": art}
     if rest in ("off", "poweroff", "power_off"):
         return "off", state
+    if art in ("on", "true", "1"):
+        # Art Mode can be cached; allow daytime operation, never power-toggle
+        # at night based on this ambiguous combination.
+        return "ambiguous", state
     if rest in ("standby", "stand_by"):
-        if art in ("on", "true", "1"):
-            # Art might be visible, or the TV may be caching art mode in standby.
-            return "ambiguous", state
         return "off", state
+    LOG.warning("TV state unconfirmed (REST=%s, art=%s); retry in five minutes",
+                rest, art)
     return "unknown", state
 
 
