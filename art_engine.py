@@ -428,36 +428,13 @@ def upload_and_select(data: bytes, allow_wake: bool = True) -> str:
 
 
 def remove_previous_managed_artworks(current_id: str) -> None:
-    """Remove only historical artworks positively tagged as owned by v2."""
-    records = history()
-    obsolete = [item for item in records if item.get("managed_by") == "art-mode-on-steroids-v2"
-                and item.get("content_id") and item["content_id"] != current_id
-                and item.get("deleted") is not True]
-    if not obsolete:
-        return
-    try:
-        present = inventory()
-    except Exception as exc:
-        LOG.warning("Cleanup inventory unavailable: %s", exc)
-        return
-    for item in obsolete:
-        cid = str(item["content_id"])
-        if cid not in present:
-            item["deleted"] = True
-        else:
-            try:
-                tv_call("delete", cid, timeout=15)
-            except Exception as exc:
-                LOG.warning("Delete %s not acknowledged: %s", cid, exc)
-            # A write might complete even when it times out: trust the inventory.
-            try:
-                item["deleted"] = cid not in inventory()
-            except Exception as exc:
-                LOG.warning("Could not verify deletion of %s: %s", cid, exc)
-                item["deleted"] = False
-        save_history(records)
-        if item["deleted"]:
-            LOG.info("Confirmed removal of prior managed artwork %s", cid)
+    """Disabled: never automatically delete Samsung artwork.
+
+    Previous behavior deleted older managed photos every successful rotation.
+    Preserve the television's library; intentional deletion must be manual.
+    """
+    LOG.debug("Automatic Samsung artwork deletion is disabled (%s)", current_id)
+
 
 
 def run_cycle(allow_wake: bool = True) -> bool:
@@ -491,7 +468,6 @@ def run_cycle(allow_wake: bool = True) -> bool:
                 "activated_at": datetime.now(timezone.utc).isoformat(),
             })
             save_history(items)
-            remove_previous_managed_artworks(content_id)
             LOG.info("Cycle finished; wallpaper updated at %s", WALLPAPER)
             return True
         except ArtChannelUnavailable as exc:
