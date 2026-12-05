@@ -427,13 +427,47 @@ def upload_and_select(data: bytes, allow_wake: bool = True) -> str:
     return new_id
 
 
-def remove_previous_managed_artworks(current_id: str) -> None:
-    """Disabled: never automatically delete Samsung artwork.
+def remove_expired_artwork(previous: dict | None, current_id: str) -> None:
+    """Delete only the immediately preceding artwork after its replacement is shown.
 
-    Previous behavior deleted older managed photos every successful rotation.
-    Preserve the television's library; intentional deletion must be manual.
+    Never sweep the history or delete Samsung/user-owned artwork. A failed
+    upload or an unverified display cannot trigger deletion.
     """
-    LOG.debug("Automatic Samsung artwork deletion is disabled (%s)", current_id)
+    if not previous or previous.get("managed_by") != "art-mode-on-steroids-v2":
+        return
+    old_id = str(previous.get("content_id") or "")
+    if not old_id or old_id == current_id or previous.get("deleted") is True:
+        return
+    try:
+        # Check the new photo remains displayed immediately before deletion.
+        if not reported_as_current(tv_call("current", timeout=15), current_id):
+            LOG.warning("Skip expired artwork deletion: new photo is not current")
+            return
+        present = inventory()
+        if old_id not in present:
+            records = history()
+            for record in reversed(records):
+                if record.get("content_id") == old_id and record.get("managed_by") == "art-mode-on-steroids-v2":
+                    record["deleted"] = True
+                    break
+            save_history(records)
+            return
+        if current_id not in present:
+            LOG.warning("Skip expired artwork deletion: replacement not in inventory")
+            return
+        tv_call("delete", old_id, timeout=15)
+        if old_id not in inventory():
+            records = history()
+            for record in reversed(records):
+                if record.get("content_id") == old_id and record.get("managed_by") == "art-mode-on-steroids-v2":
+                    record["deleted"] = True
+                    break
+            save_history(records)
+            LOG.info("Confirmed deletion of expired artwork %s", old_id)
+        else:
+            LOG.warning("Expired artwork %s still in inventory", old_id)
+    except Exception as exc:
+        LOG.warning("Could not safely delete expired artwork %s: %s", old_id, exc)
 
 
 
@@ -459,6 +493,9 @@ def run_cycle(allow_wake: bool = True) -> bool:
             # Store exactly the same processed JPEG as the one sent to the TV.
             atomic_write(WALLPAPER, data)
             when = photo_date(path)
+            previous = next((record for record in reversed(items)
+                             if record.get("managed_by") == "art-mode-on-steroids-v2"
+                             and record.get("deleted") is not True), None)
             items.append({
                 "filename": relative,
                 "content_id": content_id,
@@ -468,6 +505,7 @@ def run_cycle(allow_wake: bool = True) -> bool:
                 "activated_at": datetime.now(timezone.utc).isoformat(),
             })
             save_history(items)
+            remove_expired_artwork(previous, content_id)
             LOG.info("Cycle finished; wallpaper updated at %s", WALLPAPER)
             return True
         except ArtChannelUnavailable as exc:
